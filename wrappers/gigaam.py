@@ -159,6 +159,84 @@ class _GigaamRnntEncoder(torch.nn.Module):
             dynamo=True,
             external_data=False,
         )
+        _strip_sdpa_isnan_where(Path(filename))
+
+
+def _is_zero_scalar(graph: Any, name: str, producers: dict[str, Any]) -> bool:
+    from onnx import numpy_helper  # noqa: PLC0415
+
+    for init in graph.initializer:
+        if init.name == name:
+            arr = numpy_helper.to_array(init)
+            return bool(arr.size == 1 and float(arr.reshape(-1)[0]) == 0.0)
+    node = producers.get(name)
+    if node is not None and node.op_type == "Constant":
+        for attr in node.attribute:
+            if attr.name == "value":
+                arr = numpy_helper.to_array(attr.t)
+                return bool(arr.size == 1 and float(arr.reshape(-1)[0]) == 0.0)
+            if attr.name == "value_float":
+                return bool(attr.f == 0.0)
+    return False
+
+
+def _comes_from_softmax(name: str, producers: dict[str, Any]) -> bool:
+    src = producers.get(name)
+    if src is None:
+        return False
+    if src.op_type == "Softmax":
+        return True
+    prev = producers.get(src.input[0]) if src.input else None
+    return prev is not None and prev.op_type == "Softmax"
+
+
+def _match_sdpa_isnan_where(graph: Any, node: Any, producers: dict[str, Any]) -> tuple[Any, str] | None:
+    if node.op_type != "Where" or len(node.input) != 3:
+        return None
+    cond_name, true_name, false_name = node.input
+    cond_node = producers.get(cond_name)
+    if cond_node is None or cond_node.op_type != "IsNaN" or cond_node.input[0] != false_name:
+        return None
+    if not _is_zero_scalar(graph, true_name, producers) or not _comes_from_softmax(false_name, producers):
+        return None
+    return cond_node, false_name
+
+
+def _strip_sdpa_isnan_where(path: Path) -> int:
+    """Remove redundant Where(IsNaN(x), 0, x) after Softmax that breaks TensorRT attention fusion."""
+    import onnx  # noqa: PLC0415
+
+    model = onnx.load(str(path), load_external_data=False)
+    graph = model.graph
+    producers = {out: node for node in graph.node for out in node.output}
+    node_idx = {id(node): i for i, node in enumerate(graph.node)}
+
+    replacements: dict[str, str] = {}
+    remove_idx: set[int] = set()
+    for i, node in enumerate(graph.node):
+        matched = _match_sdpa_isnan_where(graph, node, producers)
+        if matched is None:
+            continue
+        cond_node, false_name = matched
+        replacements[node.output[0]] = false_name
+        remove_idx.update((i, node_idx[id(cond_node)]))
+
+    if not replacements:
+        return 0
+
+    for node in graph.node:
+        for k, inp in enumerate(node.input):
+            if inp in replacements:
+                node.input[k] = replacements[inp]
+    for out in graph.output:
+        if out.name in replacements:
+            out.name = replacements[out.name]
+
+    kept = [node for i, node in enumerate(graph.node) if i not in remove_idx]
+    del graph.node[:]
+    graph.node.extend(kept)
+    onnx.save_model(model, str(path))
+    return len(replacements)
 
 
 class _GigaamDualCtc(torch.nn.Module):
@@ -192,3 +270,4 @@ class _GigaamDualCtc(torch.nn.Module):
             dynamo=True,
             external_data=False,
         )
+        _strip_sdpa_isnan_where(Path(filename))
